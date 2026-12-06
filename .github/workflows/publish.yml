@@ -1,0 +1,90 @@
+name: Publish @q-division/prism-mcp
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag holding the approved staged tarball asset (e.g. v0.1.1-beta.1)"
+        required: true
+        type: string
+      asset_name:
+        description: "Exact staged tarball filename (e.g. q-division-prism-mcp-0.1.1.tgz)"
+        required: true
+        type: string
+      expected_sha256:
+        description: "Exact 64-hex SHA-256 digest from promote.py receipt.json"
+        required: true
+        type: string
+      dist_tag:
+        description: "npm dist-tag"
+        required: true
+        default: "beta"
+        type: choice
+        options:
+          - beta
+          - latest
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'justinqpham/prism-mcp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: npm-release
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d8820020 # v4.4.0
+        with:
+          node-version: 24.14.0
+          registry-url: https://registry.npmjs.org
+
+      - name: Validate inputs and download exact staged tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$ASSET_NAME" =~ ^q-division-prism-mcp-[0-9]+\.[0-9]+\.[0-9]+\.tgz$ ]]; then
+            echo "Invalid asset_name: $ASSET_NAME" >&2
+            exit 1
+          fi
+          if ! [[ "$EXPECTED_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "Invalid expected_sha256 (must be 64 lowercase hex chars)" >&2
+            exit 1
+          fi
+          if [[ "$DIST_TAG" != "beta" && "$DIST_TAG" != "latest" ]]; then
+            echo "Invalid dist_tag: $DIST_TAG" >&2
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/stage"
+          gh release download "$RELEASE_TAG"             --repo justinqpham/prism-mcp             --pattern "$ASSET_NAME"             --dir "$RUNNER_TEMP/stage"
+
+          TGZ="$RUNNER_TEMP/stage/$ASSET_NAME"
+          ACTUAL_SHA256="$(sha256sum "$TGZ" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "SHA-256 mismatch: expected $EXPECTED_SHA256, got $ACTUAL_SHA256" >&2
+            exit 1
+          fi
+
+          PKG_NAME="$(tar -xOzf "$TGZ" package/package.json | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.name);')"
+          PKG_VER="$(tar -xOzf "$TGZ" package/package.json | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.version);')"
+          if [[ "$PKG_NAME" != "@q-division/prism-mcp" ]]; then
+            echo "Unexpected package name in tarball: $PKG_NAME" >&2
+            exit 1
+          fi
+          echo "Verified $PKG_NAME@$PKG_VER sha256=$ACTUAL_SHA256"
+
+      - name: Publish via npm OIDC Trusted Publisher
+        env:
+          ASSET_NAME: ${{ inputs.asset_name }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          npm publish "$RUNNER_TEMP/stage/$ASSET_NAME"             --provenance             --access public             --tag "$DIST_TAG"
